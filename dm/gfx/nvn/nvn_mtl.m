@@ -1504,7 +1504,7 @@ void mtl_drain(void) { present_drop_for_suspend(); mtl_present_flush(); snap_dra
 
 // ================= Render replay =================
 #include "../../host/front.h"
-static int g_red_once[176];   // ids up to 175 (170-174: DM_FXAA_SCENE)
+static int g_red_once[178];   // ids up to 177 (170-174: DM_FXAA_SCENE; 176-177: triangle-list primitive restart)
 #define RED_ONCE(k, ...) do { if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
@@ -8768,6 +8768,34 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
             if (count) enc_r_draw_indexed(en, mp, count, MTLIndexTypeUInt32, g_cur_arena->gpu + off, (NSUInteger)count * 4, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
             if (g_rt_range_pending) { PD("j rt_level_range pass=%llu vc=%u", g_stat_pass, (unsigned)di->count); g_rt_range_pending = 0; }
             return;
+        }
+        // Direct triangle lists with NVN primitive restart (ported from upstream 767036e9, PR #2665, CPU path): Metal restarts only strip topologies, so a restart marker
+        // in a triangle list was read as a vertex index and shifted the grouping of every triangle after it (streaks in MGS4's Virtual Range). A list that holds the
+        // marker is compacted into a 32-bit triangle list in this frame's arena, keeping the base vertex and instancing; a list without it is drawn as before. Indices
+        // with GPU-side writes in this submission are read as they are now, as the fan / quad path does (upstream compacts those in a compute pass instead)
+        if (prim == 4 && S.restart.on && di->count > 0 && (unsigned)di->itype <= 2) {
+            int isz = 1 << di->itype;
+            if ((uint64_t)S.restart.index < (1ull << (8u * (unsigned)isz))) {
+                void *mb; uint64_t mo; const uint8_t *src;
+                if (!mtl_addr(di->ibuf, (uint64_t)di->count * isz, &mb, &mo) || !(src = [(__bridge id<MTLBuffer>)mb contents])) RED_ONCE(177, "triangle-list primitive restart: index buffer is in no memory pool, drawn as is");
+                else {
+                    src += mo;
+                    int found = 0;
+                    if (isz == 1) found = memchr(src, (int)S.restart.index, (size_t)di->count) != NULL;
+                    else if (isz == 2) { uint16_t t = (uint16_t)S.restart.index; for (int32_t i = 0; i < di->count && !found; i++) { uint16_t v; memcpy(&v, src + (size_t)i * 2, 2); found = v == t; } }
+                    else { for (int32_t i = 0; i < di->count && !found; i++) { uint32_t v; memcpy(&v, src + (size_t)i * 4, 4); found = v == S.restart.index; } }
+                    if (found) {
+                        if (pend_hits(di->ibuf, (uint64_t)di->count * isz)) RED_ONCE(176, "triangle-list primitive restart: index buffer has GPU-side writes in this submission: compacted from the current content");
+                        id<MTLBuffer> ab; size_t off = arena_alloc(((size_t)di->count * 4 + 15) & ~(size_t)15, &ab);
+                        uint32_t *d = (uint32_t *)((uint8_t *)ab.contents + off);
+                        uint32_t count = nvn_expand_primitive(d, src, (uint32_t)di->count, (unsigned)isz, 4, 1, S.restart.index);
+                        static int once; if (!once++) MLOG("triangle-list primitive restart: first list with markers compacted (%d indices -> %u, pass %llu)", di->count, count, g_stat_pass);
+                        if (count) enc_r_draw_indexed(en, mp, count, MTLIndexTypeUInt32, g_cur_arena->gpu + off, (NSUInteger)count * 4, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
+                        if (g_rt_range_pending) { PD("j rt_level_range pass=%llu vc=%u", g_stat_pass, (unsigned)di->count); g_rt_range_pending = 0; }
+                        return;
+                    }
+                }
+            }
         }
         if (di->itype == 0) {
                                 // 8-bit indices: Metal only has 16 / 32-bit. At replay they are read from guest memory and widened to 16-bit in this frame's arena (SMBW's full-screen passes and the final copy into the window all use 8-bit indices; without this the whole screen is black)
