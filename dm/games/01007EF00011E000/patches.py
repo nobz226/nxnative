@@ -109,6 +109,37 @@ def frame_step(ctx):
         emit(w)
     emit(B(here(), 0x1266880)); emit(B(here(), 0x1266950))   # apply the host's scale; skip: the original branch
     fs_put(0x126686c, [B(0x126686c, start)], 'scale apply block taken every frame when the host render scale is not 1.0')
+    model_cmd_pool_round(ctx)
+
+# Breath of the Wild 1.9.0: the Gerudo Tower crash (seedds/nxnative issue #2892, upstream f2b1d20f, engine_patches.py gsys_model_cmd_pool_round), ported to this build's stubs.
+# gsys::ModelResource::create (main+0xfafc1c, size 0xd6c; upstream's fingerprint 9dec09fa…ee99 matches this build) asks agl::GPUMemMgr for its one-shot command pool with
+# req = (x19 + 0x203) & ~3 at main+0xfb0838. createPool sizes the pool max(align4K(req), min_pool_size) (GPUMemMgr +0x78, 0x4000 here) and puts 0x640 bytes of free-list metadata
+# before it whenever the slack is >= 0x200, 0x260 otherwise. The host's NVN recordings are smaller than the Switch's pushbuffers (0x2678 vs 0x3e54 on FldObj_RuinStatueKnight_A-03),
+# so the slack grows past 0x200, the pool moves up a page and the model's RSTB-sized heap runs out: operator new returns null at main+0x155a7a4 near Gerudo Tower.
+# The stub rounds req up to the pool size itself (same pool, no extra GPU memory, metadata stays 0x260). GPUMemMgr::sInstance's GOT slot is the one
+# GPUMemBlockBase::allocImpl (main+0xebf740) loads at +0x2c/+0x34. x8-x10 and the flags are dead until the bl at +0xc30. GPUMemMgr flag bit 0 (single-block mode) and a null
+# manager keep the original request
+def model_cmd_pool_round(ctx):
+    here, emit, site, put = ctx.here, ctx.emit, ctx.site, ctx.put
+    site(0xfafc1c, 'fd7bbaa9')                                  # ModelResource::create: stp x29,x30,[sp,#-0x60]!
+    site(0xebf76c, '687500f0'); site(0xebf774, '084945f9')      # allocImpl: adrp x8,GOT page; ldr x8,[x8,#0xa90]
+    gpumem_got = 0x1d6ea90
+    at = 0xfb0838; site(at, '01f57e92')                          # and x1,x8,#~3
+    start = here()
+    emit(0x927ef501)                                             # and  x1,x8,#~3          the original request
+    emit(0x913ffc28); emit(0x9274cd08)                           # x8 = align4K(req)
+    emit(ADRP(9, here(), gpumem_got)); emit(LDRX(9, 9, (gpumem_got & 0xfff) // 8))
+    for w in (0xf9400129,   # ldr  x9,[x9]           GPUMemMgr::sInstance
+              0xb4000109,   # cbz  x9,done (+8)
+              0x3942012a,   # ldrb w10,[x9,#0x80]    flags
+              0x370000ca,   # tbnz w10,#0,done (+6)  single-block mode
+              0xf9403d29,   # ldr  x9,[x9,#0x78]     min_pool_size
+              0x913ffd29, 0x9274cd29,   # x9 = align4K(min_pool_size)
+              0xeb09011f,   # cmp  x8,x9
+              0x9a898101):  # csel x1,x8,x9,hi       max of the two
+        emit(w)
+    emit(B(here(), at + 4))                                      # done
+    put(at, [B(at, start)], 'gsys::ModelResource::create: one-shot command pool request rounded to the pool size (Gerudo Tower crash, #2892)')
 
 FRAME_STEP = {'cd57b23fa4bbad65803d9788c01821ee': frame_step}
 
