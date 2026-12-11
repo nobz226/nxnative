@@ -4552,7 +4552,10 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
     d.minFilter = (p.minf == 1 || p.minf == 3 || p.minf == 5) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     d.mipFilter = p.minf <= 1 ? MTLSamplerMipFilterNotMipmapped : (p.minf == 2 || p.minf == 3) ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
     d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
-    d.lodMinClamp = p.lod_min < 0 ? 0 : p.lod_min; d.lodMaxClamp = p.lod_max;
+    // Maxwell / D3D11-12 clamp LOD as max(min, min(max, lod)), so lod_min wins when lod_min > lod_max; Metal's
+    // lodMaxClamp wins instead (upstream d1ef5d7b, issue #3749: Luncheon Kingdom lava's LavaHot_ind sampler passes
+    // lod_min 2.3/2.5 with lod_max 0, which Metal sampled at mip 0). Raising lodMaxClamp to lodMinClamp matches Maxwell.
+    { float lo = p.lod_min > 0.f ? p.lod_min : 0.f; d.lodMinClamp = lo; d.lodMaxClamp = p.lod_max > lo ? p.lod_max : lo; }
     d.lodBias = p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias;   // SetLodBias: Maxwell's sampler bias, Metal 26's range [-16, 15.99]
     d.maxAnisotropy = p.aniso < 1 ? 1 : p.aniso > 16 ? 16 : (NSUInteger)p.aniso;
     // DM_ANISO=2..16: at least that much anisotropic filtering on the game's mipmapped, linearly filtered samplers (surface textures seen at an angle: ground, walls).
