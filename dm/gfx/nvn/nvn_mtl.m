@@ -33879,7 +33879,11 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
 // Replacing the scaler waits for earlier presents; throttle replacement during resizing, and keep standard scaling for refused sizes. Offscreen captures own separate state.
 #define FX_REMAKE_PRESENTS 30
 // in, out: the scaler's own input and output (nil until needed); in_place_n, direct_n: presents that read the presented texture, wrote the canvas
-typedef struct { id<MTL4FXSpatialScaler> sc; id<MTLTexture> in, out; uint64_t made_at, in_place_n, direct_n; int made; NSUInteger refused[6]; } fx_state;
+// spare: scalers made earlier for other sizes, kept with their textures. A game whose dynamic resolution flips between sizes (Super Mario Galaxy 1 and 2 docked: 1920x1080 and
+// 1920x1032 every few seconds) swaps a spare back in at once; remaking it waited FX_REMAKE_PRESENTS presents, scaled bilinearly meanwhile, and the picture pulsed soft and sharp
+enum { FX_SPARES = 3 };
+typedef struct { id<MTL4FXSpatialScaler> sc; id<MTLTexture> in, out; NSUInteger key[6]; uint64_t used; } fx_spare;
+typedef struct { id<MTL4FXSpatialScaler> sc; id<MTLTexture> in, out; uint64_t made_at, in_place_n, direct_n; int made; NSUInteger refused[6]; NSUInteger key[6]; fx_spare spare[FX_SPARES]; uint64_t swaps; } fx_state;
 static fx_state g_fx_present;   // only the present thread encodes or replaces the scaler
 static id<MTL4Compiler> g_fx_comp;
 static int g_fx_mode = -1;   // 1 = metalfx, 0 = off
@@ -33921,9 +33925,27 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
     id<MTL4FXSpatialScaler> sc = fx->sc;
     if (!sc || sc.inputWidth != cw || sc.inputHeight != ch || sc.colorTextureFormat != raw.pixelFormat || sc.outputWidth != ow || sc.outputHeight != oh || sc.outputTextureFormat != out_pf) {
         if (!memcmp(key, fx->refused, sizeof key)) return nil;
-        if (remake_wait && fx->made && g_present_n < fx->made_at + FX_REMAKE_PRESENTS) return nil;
-        if (remake_wait) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
-        res_remove(fx->in); res_remove(fx->out); fx->sc = nil; fx->in = fx->out = nil;
+        int hit = -1; for (int i = 0; i < FX_SPARES; i++) if (fx->spare[i].sc && !memcmp(fx->spare[i].key, key, sizeof key)) hit = i;
+        if (hit < 0 && remake_wait && fx->made && g_present_n < fx->made_at + FX_REMAKE_PRESENTS) return nil;
+        // presents still on the GPU may read the textures about to be written: a new scaler's (the old ones are freed), or a spare used in the last few presents
+        int wait = hit < 0 || g_present_n < fx->spare[hit].used + 8;
+        if (remake_wait && wait) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
+        // the current scaler becomes a spare: in the slot of the one swapped in, else an empty slot, else in place of the least recently used (its textures freed)
+        int slot = hit;
+        if (slot < 0) for (int i = 0; i < FX_SPARES && slot < 0; i++) if (!fx->spare[i].sc) slot = i;
+        if (slot < 0) { slot = 0; for (int i = 1; i < FX_SPARES; i++) if (fx->spare[i].used < fx->spare[slot].used) slot = i; }
+        fx_spare take = hit >= 0 ? fx->spare[hit] : (fx_spare){0};
+        if (hit < 0 && fx->spare[slot].sc) { res_remove(fx->spare[slot].in); res_remove(fx->spare[slot].out); }
+        if (fx->sc) { fx->spare[slot] = (fx_spare){fx->sc, fx->in, fx->out, {0}, g_present_n}; memcpy(fx->spare[slot].key, fx->key, sizeof key); }
+        else fx->spare[slot] = (fx_spare){0};
+        fx->sc = nil; fx->in = fx->out = nil;
+        if (hit >= 0) {
+            fx->sc = sc = take.sc; fx->in = take.in; fx->out = take.out; memcpy(fx->key, key, sizeof key);
+            if (fx->swaps++ < 4 || !(fx->swaps & (fx->swaps - 1)))
+                MLOG("present upscaling: MetalFX scaler for %lux%lu → %lux%lu taken back from the spares (swap %llu, no remake%s)", (unsigned long)cw, (unsigned long)ch, (unsigned long)ow, (unsigned long)oh,
+                     (unsigned long long)fx->swaps, wait ? ", waited for presents in flight" : "");
+            goto have_scaler;
+        }
         uint64_t t0 = now_ns(); NSError *e = nil;
         if (!g_fx_comp) g_fx_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&e];
         MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
@@ -33934,10 +33956,11 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
         if (!sc) { memcpy(fx->refused, key, sizeof key);
             MLOG("present upscaling: MetalFX makes no spatial scaler for %lux%lu format %lu → %lux%lu format %lu%s; this size is scaled bilinearly", (unsigned long)cw, (unsigned long)ch, (unsigned long)raw.pixelFormat,
                  (unsigned long)ow, (unsigned long)oh, (unsigned long)out_pf, g_fx_comp ? "" : " (no Metal 4 compiler)"); return nil; }
-        fx->sc = sc;
+        fx->sc = sc; memcpy(fx->key, key, sizeof key);
         MLOG("present upscaling: MetalFX spatial scaler %lux%lu → %lux%lu (format %lu → %lu, scaler #%d, made in %.1f ms)", (unsigned long)cw, (unsigned long)ch, (unsigned long)ow, (unsigned long)oh,
              (unsigned long)raw.pixelFormat, (unsigned long)out_pf, fx->made, (now_ns() - t0) / 1e6);
     }
+have_scaler:;
     // The picture is the whole presented texture, which the scaler can read: it reads that texture (the copy only moved the rectangle to the origin)
     static int in_place_ok = -1; if (in_place_ok < 0) { const char *e = getenv("DM_FX_INPLACE"); in_place_ok = !(e && !strcmp(e, "0")); }
     int in_place = in_place_ok && !r[0] && !r[1] && raw.width == cw && raw.height == ch && (raw.usage & sc.colorTextureUsage) == sc.colorTextureUsage && raw.storageMode == MTLStorageModePrivate;
@@ -34251,6 +34274,130 @@ static int up_mfx_encode(NvShader *cs) {
                             (unsigned long)out.height, (unsigned long)out.pixelFormat, sout ? "straight" : "drawn back", srgb ? ", decoded from sRGB" : root ? ", squared from its square roots" : same ? ", same encoding" : "");
     return 1;
 }
+// ---------- Anti-aliasing of the game's picture (DM_FXAA) ----------
+// DM_FXAA=1 runs FXAA 3.11 (Timothy Lottes, quality preset: edge threshold 1/6, minimum 1/12, subpixel 0.75, 8 search steps) over the picture's rectangle at the game's own size, before
+// MetalFX or the bilinear pass scales it: Super Mario Galaxy 1 and 2 render 1920x1080 docked with no anti-aliasing of their own, and their thin geometry stair-steps. Luma is taken from
+// the stored (display-encoded) colour, as FXAA expects. The pass writes a texture of the source's size and format, in the same rectangle, so the rest of the present is unchanged;
+// compiled from source on first use (about 50 ms once). Only the live present (g_fx_present) takes it: screenshots and captures read the game's own picture
+static NSString *const k_fxaa_msl = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct V { float4 p [[position]]; };\n"
+"vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
+"struct P { float4 r; float4 e; };   // r: 1 / texture width, 1 / height; e: the rectangle's first and last texel centres (uv)\n"
+"static float4 tap(texture2d<float> t, sampler s, constant P &p, float2 q) { return t.sample(s, clamp(q, p.e.xy, p.e.zw)); }\n"
+"static float lum(float4 c) { return dot(c.rgb, float3(0.299, 0.587, 0.114)); }\n"
+"constant float Q[7] = {1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0};\n"
+"fragment float4 fs_fxaa(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant P &p [[buffer(0)]]) {\n"
+"    float2 rcp = p.r.xy, posM = in.p.xy * rcp;\n"
+"    float4 rgbyM = tap(t, s, p, posM); float lumaM = lum(rgbyM);\n"
+"    float lumaS = lum(tap(t, s, p, posM + float2(0, 1) * rcp)), lumaE = lum(tap(t, s, p, posM + float2(1, 0) * rcp));\n"
+"    float lumaN = lum(tap(t, s, p, posM + float2(0, -1) * rcp)), lumaW = lum(tap(t, s, p, posM + float2(-1, 0) * rcp));\n"
+"    float rangeMax = max(max(lumaN, lumaW), max(lumaE, max(lumaS, lumaM)));\n"
+"    float rangeMin = min(min(lumaN, lumaW), min(lumaE, min(lumaS, lumaM)));\n"
+"    float range = rangeMax - rangeMin;\n"
+"    if (range < max(0.0833, rangeMax * 0.166)) return float4(rgbyM.rgb, 1);\n"
+"    float lumaNW = lum(tap(t, s, p, posM + float2(-1, -1) * rcp)), lumaSE = lum(tap(t, s, p, posM + float2(1, 1) * rcp));\n"
+"    float lumaNE = lum(tap(t, s, p, posM + float2(1, -1) * rcp)), lumaSW = lum(tap(t, s, p, posM + float2(-1, 1) * rcp));\n"
+"    float lumaNS = lumaN + lumaS, lumaWE = lumaW + lumaE, subpixRcpRange = 1.0 / range, subpixNSWE = lumaNS + lumaWE;\n"
+"    float edgeHorz1 = -2.0 * lumaM + lumaNS, edgeVert1 = -2.0 * lumaM + lumaWE;\n"
+"    float lumaNESE = lumaNE + lumaSE, lumaNWNE = lumaNW + lumaNE;\n"
+"    float edgeHorz2 = -2.0 * lumaE + lumaNESE, edgeVert2 = -2.0 * lumaN + lumaNWNE;\n"
+"    float lumaNWSW = lumaNW + lumaSW, lumaSWSE = lumaSW + lumaSE;\n"
+"    float edgeHorz4 = abs(edgeHorz1) * 2.0 + abs(edgeHorz2), edgeVert4 = abs(edgeVert1) * 2.0 + abs(edgeVert2);\n"
+"    float edgeHorz3 = -2.0 * lumaW + lumaNWSW, edgeVert3 = -2.0 * lumaS + lumaSWSE;\n"
+"    float edgeHorz = abs(edgeHorz3) + edgeHorz4, edgeVert = abs(edgeVert3) + edgeVert4;\n"
+"    float subpixNWSWNESE = lumaNWSW + lumaNESE, lengthSign = rcp.x;\n"
+"    bool horzSpan = edgeHorz >= edgeVert;\n"
+"    float subpixA = subpixNSWE * 2.0 + subpixNWSWNESE;\n"
+"    if (!horzSpan) { lumaN = lumaW; lumaS = lumaE; } else lengthSign = rcp.y;\n"
+"    float subpixB = subpixA * (1.0 / 12.0) - lumaM;\n"
+"    float gradientN = lumaN - lumaM, gradientS = lumaS - lumaM, lumaNN = lumaN + lumaM, lumaSS = lumaS + lumaM;\n"
+"    bool pairN = abs(gradientN) >= abs(gradientS);\n"
+"    float gradient = max(abs(gradientN), abs(gradientS));\n"
+"    if (pairN) lengthSign = -lengthSign;\n"
+"    float subpixC = saturate(abs(subpixB) * subpixRcpRange);\n"
+"    float2 posB = posM, offNP = horzSpan ? float2(rcp.x, 0) : float2(0, rcp.y);\n"
+"    if (!horzSpan) posB.x += lengthSign * 0.5; else posB.y += lengthSign * 0.5;\n"
+"    float2 posN = posB - offNP, posP = posB + offNP;\n"
+"    float subpixD = -2.0 * subpixC + 3.0, subpixE = subpixC * subpixC;\n"
+"    if (!pairN) lumaNN = lumaSS;\n"
+"    float gradientScaled = gradient * 0.25, lumaMM = lumaM - lumaNN * 0.5, subpixF = subpixD * subpixE;\n"
+"    bool lumaMLTZero = lumaMM < 0.0;\n"
+"    float lumaEndN = lum(tap(t, s, p, posN)) - lumaNN * 0.5, lumaEndP = lum(tap(t, s, p, posP)) - lumaNN * 0.5;\n"
+"    bool doneN = abs(lumaEndN) >= gradientScaled, doneP = abs(lumaEndP) >= gradientScaled;\n"
+"    for (int i = 0; i < 7 && !(doneN && doneP); i++) {\n"
+"        if (!doneN) { posN -= offNP * Q[i]; lumaEndN = lum(tap(t, s, p, posN)) - lumaNN * 0.5; doneN = abs(lumaEndN) >= gradientScaled; }\n"
+"        if (!doneP) { posP += offNP * Q[i]; lumaEndP = lum(tap(t, s, p, posP)) - lumaNN * 0.5; doneP = abs(lumaEndP) >= gradientScaled; }\n"
+"    }\n"
+"    float dstN = horzSpan ? posM.x - posN.x : posM.y - posN.y, dstP = horzSpan ? posP.x - posM.x : posP.y - posM.y;\n"
+"    bool goodSpanN = (lumaEndN < 0.0) != lumaMLTZero, goodSpanP = (lumaEndP < 0.0) != lumaMLTZero;\n"
+"    float spanLengthRcp = 1.0 / (dstP + dstN);\n"
+"    bool directionN = dstN < dstP;\n"
+"    float dst = min(dstN, dstP);\n"
+"    bool goodSpan = directionN ? goodSpanN : goodSpanP;\n"
+"    float subpixG = subpixF * subpixF, pixelOffset = dst * -spanLengthRcp + 0.5, subpixH = subpixG * 0.75;\n"
+"    float pixelOffsetSubpix = max(goodSpan ? pixelOffset : 0.0, subpixH);\n"
+"    if (!horzSpan) posM.x += pixelOffsetSubpix * lengthSign; else posM.y += pixelOffsetSubpix * lengthSign;\n"
+"    return float4(tap(t, s, p, posM).rgb, 1);\n"
+"}\n";
+static int fxaa_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_FXAA"); v = e && atoi(e) != 0;
+        MLOG("present anti-aliasing (DM_FXAA): %s", v ? "FXAA 3.11 on the game's picture at its own size, before it is scaled" : "off"); }
+    return v;
+}
+// The pass into cb (the present's command buffer, before the scaler): returns the anti-aliased texture (raw's size and format, the same rectangle r), or nil to present raw as it is
+static id<MTLTexture> fxaa_encode(id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteger r[4]) {
+    static id<MTLRenderPipelineState> ps; static MTLPixelFormat ps_pf; static id<MTL4ArgumentTable> at; static id<MTLSamplerState> samp;
+    static id<MTLBuffer> ub; static unsigned ui; static id<MTLTexture> out; static int failed;
+    if (failed) return nil;
+    if (!ps || ps_pf != raw.pixelFormat) {
+        NSError *e = nil; id<MTLLibrary> lib = dev_lib(k_fxaa_msl, &e);
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fs_fxaa"];
+        pd.colorAttachments[0].pixelFormat = raw.pixelFormat;
+        ps = lib ? dev_rps(pd, &e) : nil; ps_pf = raw.pixelFormat;
+        if (!ps) { failed = 1; MLOG("[RED] FXAA: the pass cannot be made (%s); presenting without it", e.localizedDescription.UTF8String ?: "no library"); return nil; }
+        MLOG("FXAA: pass made for format %lu", (unsigned long)raw.pixelFormat);
+    }
+    if (!at) {
+        NSError *ate = nil; MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+        ad.maxTextureBindCount = 1; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1;
+        at = [g_dev newArgumentTableWithDescriptor:ad error:&ate];
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+        sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge; sd.supportArgumentBuffers = YES;
+        samp = [g_dev newSamplerStateWithDescriptor:sd];
+        ub = [g_dev newBufferWithLength:8 * 32 options:MTLResourceStorageModeShared];
+        if (!at || !samp || !ub) { failed = 1; MLOG("[RED] FXAA: no argument table, sampler or buffer; presenting without it"); return nil; }
+        ub.label = @"FXAA constants"; res_add(ub); res_commit();
+    }
+    // The output: the source's whole size, so the game's dynamic resolution (a smaller rectangle every few seconds) never remakes it; made again only for a new source size or format
+    if (!out || out.width != raw.width || out.height != raw.height || out.pixelFormat != raw.pixelFormat) {
+        if (out) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); res_remove(out); out = nil; }
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:raw.pixelFormat width:raw.width height:raw.height mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        out = [g_dev newTextureWithDescriptor:td];
+        if (!out) { failed = 1; MLOG("[RED] FXAA: cannot create its %lux%lu texture; presenting without it", (unsigned long)raw.width, (unsigned long)raw.height); return nil; }
+        out.label = @"FXAA output"; res_add(out); res_commit();
+        MLOG("FXAA: output %lux%lu (format %lu)", (unsigned long)raw.width, (unsigned long)raw.height, (unsigned long)raw.pixelFormat);
+    }
+    MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+    rp.colorAttachments[0].texture = out; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!en) return nil;
+    [en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];   // after the game's frame and the last present that read out
+    unsigned slot = ui++ % 8; float *u = (float *)((char *)ub.contents + slot * 32); float tw = raw.width, th = raw.height;
+    u[0] = 1.0f / tw; u[1] = 1.0f / th; u[2] = u[3] = 0;
+    u[4] = (r[0] + 0.5f) / tw; u[5] = (r[1] + 0.5f) / th; u[6] = (r[0] + r[2] - 0.5f) / tw; u[7] = (r[1] + r[3] - 0.5f) / th;
+    [en setArgumentTable:at atStages:MTLRenderStageFragment];
+    [at setTexture:raw.gpuResourceID atIndex:0]; [at setSamplerState:samp.gpuResourceID atIndex:0];
+    at_addr(at, ub.gpuAddress + slot * 32, 0, "FXAA table slot", 1);
+    [en setViewport:(MTLViewport){(double)r[0], (double)r[1], (double)r[2], (double)r[3], 0, 1}]; [en setRenderPipelineState:ps];
+    [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    m4_end(en);
+    return out;
+}
 // The present pass: src's valid rectangle drawn into dst (the drawable, or a screenshot's texture) as present_encode draws it, through MetalFX first where fx_encode takes it
 // (fx: the scaler state to use, nil = bilinear). uvb: the pass's crop constants (one buffer per present allocator, written by the CPU)
 static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], id<MTLBuffer> uvb, fx_state *fx) {
@@ -34266,7 +34413,9 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route: MetalFX scales the window's
     // own (perceptual) values, which the route's pass then decodes, from a scaler output of half floats (an 8-bit one would band the PQ values)
     MTLPixelFormat fx_pf = route == ROUTE_COPY ? dst.pixelFormat : MTLPixelFormatRGBA16Float;
-    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, direct_ok && full && !flipped && route == ROUTE_COPY ? dst : nil, &wrote) : nil;
+    id<MTLTexture> tex = present_raw_src(src);
+    if (fx == &g_fx_present && fxaa_on()) { id<MTLTexture> aa = fxaa_encode(cb, tex, r); if (aa) tex = aa; }   // the same rectangle of a texture of the same size
+    id<MTLTexture> up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, direct_ok && full && !flipped && route == ROUTE_COPY ? dst : nil, &wrote) : nil;
     if (wrote) return PRESENT_METALFX;
     if (up && fx == &g_fx_present) { static int once; if (!once++)
         MLOG("present upscaling: the present pass draws MetalFX's output into the drawable: %s (drawable %lux%lu format %lu usage %#lx, picture %lux%lu)",
