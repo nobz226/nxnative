@@ -417,7 +417,9 @@ def stub(ctx):
               0x1e270104):  # fmov s4,w8          (original)
         emit(w)
     emit(B(here(), view + view_off + 0x10))
-    fs_put(view + view_off, [B(view + view_off, start)], 'view render size x the host render scale (1.0 = original)'); ctx.render_scale = 1
+    # Nobz: factors up to 2.0 are taken (RENDER_SCALE 2), as for Breath of the Wild: 1.2 = 1920x1075 docked (the screen's 1080p), 1.6 = 2560x1434.
+    # Above 1.2 the views outgrow the 1920x1080 screen the game sizes its targets for; experimental, untested.
+    fs_put(view + view_off, [B(view + view_off, start)], 'view render size x the host render scale (1.0 = original)'); ctx.render_scale = 2
     start = here(); emit(0xbd402906); emit(ADRP(8, here(), FS_STATE_OFF))   # ldr s6,[x8,#0x28] (original: the dynamic multiplier); x8 is dead after it
     for w in (0xbd401107,   # ldr s7,[x8,#0x10]
               0x1e2e1010,   # fmov s16,#1.0
