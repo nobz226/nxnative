@@ -12810,10 +12810,25 @@ void mtl_gsb_stats(uint64_t *n, uint64_t *bytes) { *n = g_gsb_stores; *bytes = g
 // Packaged / CPU-written textures (tex_storage_dst) always mirror GPU writes back so later CPU re-uploads keep them; un-uploaded GPU textures mirror only in CPU_CACHED pools
 // (which games may read back with memcpy, e.g. Ocarina of Time terrain defragmentation), not in write-combined CPU_UNCACHED pools where GPU-only texture heaps and megatexture
 // caches would otherwise fault gigabytes of unused guest RAM and burn tens of GB/s of GPU swizzle bandwidth (Indiana Jones: 1,520 MB heap + 64 MB per-frame virtual-texture caches).
+// DM_NVN_GSB_IMAGE=<W>x<H>: an uncompressed 2D IMAGE texture of exactly that size (no other excluded flag) is stored like any other GPU texture the CPU can read.
+// Xenoblade Chronicles DE Switch 2 Edition (0400FF500E34A001) draws its save-file picture into a 320x180 RGBA8 IMAGE texture (flags 0x4) in a CPU_CACHED pool and reads
+// that storage with the CPU into bfsgame*.tmb: without the store the picture in the save menu was black.
+static int gsb_image_ok(const tex_t *t) {
+    static int w = -1, h = 0;
+    if (w < 0) { const char *e = getenv("DM_NVN_GSB_IMAGE"); if (!e || sscanf(e, "%dx%d", &w, &h) != 2 || w <= 0 || h <= 0) w = h = 0;
+                 else LOG("[nvn-mtl] DM_NVN_GSB_IMAGE: GPU writes into %dx%d IMAGE textures the CPU can read are stored into their storage", w, h); }
+    return w > 0 && (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !fmt_compressed(t->d.format) && t->d.target == NVN_TEXTURE_TARGET_2D &&
+        (int)t->d.width == w && (int)t->d.height == h && t->d.depth <= 1;
+}
 static int gsb_target(const tex_t *t) {
     if (!t || !t->mem || !t->pool || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY) return 0;
     if (tex_storage_dst(t)) return 1;
     if (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED) return 0;
+    if (gsb_image_ok(t)) {
+        tex_t c = *t; c.d.flags &= ~NVN_TEXTURE_FLAGS_IMAGE; int ok = tex_storage_ok(&c, 1) && !tex_cpu_written(t);
+        static uint64_t last; static int n; if (t->serial != last && n < 32) { last = t->serial; n++; LOG("[nvn-mtl] DM_NVN_GSB_IMAGE ser=%llu %ux%u format %#x flags %#x pool flags %#x: %s", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, t->d.flags, t->pool->flags, ok ? "stored" : "not stored (storage not usable or CPU-written)"); }
+        return ok;
+    }
     return tex_storage_ok(t, !fmt_compressed(t->d.format)) && !tex_cpu_written(t);
 }
 // Whether the host texture holds the storage's bytes (not a format the host widens, a depth or multisample texture, or an uncompressed stand-in of a block-compressed format)
