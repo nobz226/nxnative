@@ -59,6 +59,8 @@ Switch 2 games that query the display's resolution, while **Docked**. The output
 
 A game that renders below the screen's resolution is scaled up to the screen. **Standard**, the default, scales smoothly; **MetalFX** uses Apple's MetalFX upscaler, which sharpens edges and text as it scales.
 
+**Upscaling limit** (`DM_PRESENT_UPSCALE_LIMIT`, with MetalFX): **1440p** or **1080p** stops MetalFX at that size and stretches the rest of the way smoothly, for less GPU time on a 4K screen; **Display**, the default, upscales to the screen.
+
 ```mermaid
 flowchart LR
     G["Game's picture<br/>handheld 1280x720<br/>docked 1920x1080"] --> S{Upscaling}

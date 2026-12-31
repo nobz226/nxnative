@@ -960,7 +960,8 @@ def render_step(ctx):
     # The dynamic-resolution method keeps its scale in s<scale_reg> (0.8-1.0 rounded to 0.05 steps, or forced 0.75/0.5)
     # and applies it from apply_site to each view's scale and uking_dynamic_resolution_ratio. Setting s<scale_reg> there
     # keeps every consumer consistent; when the host factor != 1.0, skip_site enters the apply block every frame so the
-    # factor holds with dynamic resolution off too. Factors above 1.0 are refused by the loader. x8, s0, s1 and flags are dead.
+    # factor holds with dynamic resolution off too. Factors up to 2.0 are taken (RENDER_SCALE 2; 1.2 = 1920x1080, 1.6 = 2560x1440 docked, the Switch 2
+    # Edition's top); the per-frame texture pool's size is unknown, so above 1.0 is experimental. x8, s0, s1 and flags are dead.
     fs_site(apply_site, struct.pack('<I', orig).hex())
     fs_site(skip_site, struct.pack('<I', B(skip_site, skip_target)).hex())
     apply = here(); emit(ADRP(8, here(), FS_STATE_OFF))
@@ -975,7 +976,7 @@ def render_step(ctx):
         emit(w)
     emit(B(here(), apply_site + 4))
     fs_put(apply_site, [B(apply_site, apply)], '3D view scale = the host render scale (1.0 = the game\'s dynamic resolution)')
-    ctx.render_scale = 1
+    ctx.render_scale = 2
     start = here(); emit(ADRP(8, here(), FS_STATE_OFF))
     for w in (0xb9401108,   # ldr w8,[x8,#0x10]      render scale (float bits)
               0x34000088,   # cbz w8,skip (+4)       not set

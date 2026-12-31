@@ -42321,6 +42321,19 @@ static int fx_mode(void) {
     MLOG("present upscaling (DM_PRESENT_UPSCALE): %s", v ? "metalfx, MetalFX's spatial scaler where the picture is shown larger than the game renders it" : "off, bilinear");
     return g_fx_mode = v;
 }
+// DM_PRESENT_UPSCALE_LIMIT=1440 or 1080: MetalFX's output fits a 2560x1440 or 1920x1080 box, the picture's shape kept; the present pass stretches it the rest of the way bilinearly
+static void fx_limit(NSUInteger *w, NSUInteger *h) {
+    static int lim = -1;
+    if (lim < 0) {
+        const char *e = getenv("DM_PRESENT_UPSCALE_LIMIT"); int v = e ? atoi(e) : 0;
+        if (v != 1440 && v != 1080) { if (v) MLOG("[RED] DM_PRESENT_UPSCALE_LIMIT=%s: 1440, 1080 or 0; no limit", e); v = 0; }
+        if (v) MLOG("present upscaling limit (DM_PRESENT_UPSCALE_LIMIT): %dp", v);
+        lim = v;
+    }
+    if (!lim) return;
+    double s = fmin(lim * 16 / 9.0 / (double)*w, (double)lim / (double)*h);
+    if (s < 1) { *w = (NSUInteger)round((double)*w * s); *h = (NSUInteger)round((double)*h * s); }
+}
 // MetalFX scales the content (cw x ch) to its rectangle on the canvas (vp) when the rectangle is at least as large in both directions and larger in one
 static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
     NSUInteger w = (NSUInteger)vp.width, h = (NSUInteger)vp.height;
@@ -42342,7 +42355,8 @@ static id<MTLTexture> fx_tex(__strong id<MTLTexture> *slot, MTLPixelFormat pf, N
 // iPad Pro 13" M4, Breath of the Wild 1920x1440 → 2752x2064: writing the canvas took the present command buffer from 1.61 to 1.34 ms
 static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteger r[4], MTLViewport vp, MTLPixelFormat out_pf, int remake_wait, id<MTLTexture> canvas, int *wrote) {
     NSUInteger cw = r[2], ch = r[3], ow = (NSUInteger)vp.width, oh = (NSUInteger)vp.height;
-    if (fx_mode() != 1 || !fx_wanted(vp, cw, ch)) return nil;
+    fx_limit(&ow, &oh);   // a smaller output than vp: not written into the canvas (direct needs its size), the present pass stretches it
+    if (fx_mode() != 1 || !fx_wanted((MTLViewport){0, 0, (double)ow, (double)oh, 0, 1}, cw, ch)) return nil;
     NSUInteger key[6] = {cw, ch, raw.pixelFormat, ow, oh, out_pf};
     id<MTL4FXSpatialScaler> sc = fx->sc;
     if (!sc || sc.inputWidth != cw || sc.inputHeight != ch || sc.colorTextureFormat != raw.pixelFormat || sc.outputWidth != ow || sc.outputHeight != oh || sc.outputTextureFormat != out_pf) {
@@ -42699,7 +42713,7 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
         MLOG("present upscaling: the present pass draws MetalFX's output into the drawable: %s (drawable %lux%lu format %lu usage %#lx, picture %lux%lu)",
              !direct_ok ? "DM_FX_DIRECT=0" : route != ROUTE_COPY ? "the HDR route converts it" : !full ? "the picture does not fill it" : flipped ? "the lower-left origin flips it" : "the scaler cannot write it",
              (unsigned long)dst.width, (unsigned long)dst.height, (unsigned long)dst.pixelFormat, (unsigned long)dst.usage, (unsigned long)up.width, (unsigned long)up.height); }
-    if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
+    if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1 (stretched when DM_PRESENT_UPSCALE_LIMIT made it smaller)
     MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
     rp.colorAttachments[0].texture = dst;
     rp.colorAttachments[0].loadAction = full ? MTLLoadActionDontCare : MTLLoadActionClear;
